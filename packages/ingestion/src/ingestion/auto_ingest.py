@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import structlog
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 from ingestion.config import settings
 
 log = structlog.get_logger()
@@ -118,10 +119,62 @@ def get_ingested_sessions(engine) -> set[tuple[int, str, str]]:
         raise exc
 
 
+def _tables_with_session_key(conn) -> list[str]:
+    """Every table except `sessions` that has a session_key column."""
+    rows = conn.execute(
+        text("""
+            SELECT c.table_name
+            FROM information_schema.columns c
+            JOIN information_schema.tables t
+              ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+            WHERE c.table_schema = current_schema()
+              AND c.column_name = 'session_key'
+              AND t.table_type = 'BASE TABLE'
+              AND c.table_name <> 'sessions'
+            ORDER BY c.table_name
+        """)
+    ).scalars().all()
+    return list(rows)
+
+
+def delete_sessions(conn, session_keys: list[int]) -> None:
+    """Delete sessions and every row that references them, in one transaction.
+
+    Child tables can reference each other, so retry the ones a foreign key
+    blocks until every table is empty for these sessions.
+    """
+    pending = _tables_with_session_key(conn)
+    for _ in range(len(pending) + 1):
+        blocked: list[str] = []
+        for table in pending:
+            try:
+                with conn.begin_nested():
+                    conn.execute(
+                        text(f'DELETE FROM "{table}" WHERE session_key = ANY(:keys)'),
+                        {"keys": session_keys},
+                    )
+            except IntegrityError:
+                blocked.append(table)
+        if not blocked:
+            break
+        if len(blocked) == len(pending):
+            raise RuntimeError(f"cannot delete session rows from: {', '.join(blocked)}")
+        pending = blocked
+    conn.execute(
+        text("DELETE FROM sessions WHERE session_key = ANY(:keys)"),
+        {"keys": session_keys},
+    )
+
+
+def purge_enabled() -> bool:
+    """Practice purging is opt-in: it deletes data the prediction model uses."""
+    return os.environ.get("PURGE_OLD_PRACTICE_SESSIONS", "").lower() in {"1", "true", "yes"}
+
+
 def purge_practice_sessions(engine, current_year: int, current_gp: str) -> int:
     """Keep only practice sessions for the current GP and same GP from the previous year."""
     with engine.connect() as conn:
-        rows = (
+        session_keys = list(
             conn.execute(
                 text("""
             SELECT session_key
@@ -143,33 +196,9 @@ def purge_practice_sessions(engine, current_year: int, current_gp: str) -> int:
             .scalars()
             .all()
         )
-
-        session_keys = list(rows)
         if not session_keys:
             return 0
-
-        conn.execute(
-            text("DELETE FROM telemetry WHERE session_key = ANY(:session_keys)"),
-            {"session_keys": session_keys},
-        )
-        conn.execute(
-            text(
-                "DELETE FROM lap_telemetry_stats WHERE session_key = ANY(:session_keys)"
-            ),
-            {"session_keys": session_keys},
-        )
-        conn.execute(
-            text("DELETE FROM lap_times WHERE session_key = ANY(:session_keys)"),
-            {"session_keys": session_keys},
-        )
-        conn.execute(
-            text("DELETE FROM drivers WHERE session_key = ANY(:session_keys)"),
-            {"session_keys": session_keys},
-        )
-        conn.execute(
-            text("DELETE FROM sessions WHERE session_key = ANY(:session_keys)"),
-            {"session_keys": session_keys},
-        )
+        delete_sessions(conn, session_keys)
         conn.commit()
         return len(session_keys)
 
@@ -308,7 +337,9 @@ def ingest_session(year: int, gp_name: str, session_type: str) -> bool | None:
 def run_once() -> bool:
     current_year = datetime.now(timezone.utc).year
     engine = create_engine(settings.db_url)
-    lock_conn = engine.connect()
+    # Autocommit: a session-level advisory lock needs no open transaction, and
+    # an idle open one gets the connection killed by Neon mid-run.
+    lock_conn = engine.connect().execution_options(isolation_level="AUTOCOMMIT")
     lock_acquired = False
 
     try:
@@ -377,7 +408,7 @@ def run_once() -> bool:
             raise RuntimeError(f"Failed to ingest {failed} completed session(s)")
 
         if new_sessions > 0:
-            if latest_gp_ingested:
+            if latest_gp_ingested and purge_enabled():
                 deleted = purge_practice_sessions(
                     engine, current_year, latest_gp_ingested
                 )

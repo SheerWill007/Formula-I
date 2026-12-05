@@ -144,6 +144,17 @@ def test_pick_meeting_exact_partial_and_ambiguous():
     assert oi.pick_meeting(ms, "Testing") is None  # testing is never a race weekend
 
 
+def test_pick_meeting_skips_cancelled_meeting_with_same_name():
+    # 2026: the April Bahrain GP was cancelled and re-run in Kuala Lumpur under
+    # the same meeting_name. The live one must win instead of "ambiguous".
+    ms = [
+        {"meeting_name": "Bahrain Grand Prix", "meeting_key": 1282, "is_cancelled": True},
+        {"meeting_name": "Bahrain Grand Prix", "meeting_key": 1308, "is_cancelled": False},
+    ]
+    assert oi.pick_meeting(ms, "Bahrain")["meeting_key"] == 1308
+    assert oi.pick_meeting(ms, "Bahrain Grand Prix")["meeting_key"] == 1308
+
+
 def test_session_info_maps_names_and_skips_cancelled():
     meeting = {"meeting_name": "Chinese Grand Prix", "country_name": "China"}
     sess = {"session_key": 5, "year": 2025, "session_name": "Sprint Qualifying", "date_start": at(0)}

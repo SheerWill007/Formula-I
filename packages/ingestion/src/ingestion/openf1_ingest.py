@@ -136,7 +136,11 @@ def build_session_info(meeting: dict, sess: dict) -> dict | None:
 def pick_meeting(meetings: list[dict], gp: str) -> dict | None:
     """Match a GP by name: exact first, then a unique case-insensitive substring."""
     wanted = gp.strip().casefold()
-    real = [m for m in meetings if "testing" not in m["meeting_name"].casefold()]
+    real = [
+        m
+        for m in meetings
+        if "testing" not in m["meeting_name"].casefold() and not m.get("is_cancelled")
+    ]
     exact = [m for m in real if m["meeting_name"].casefold() == wanted]
     if len(exact) == 1:
         return exact[0]

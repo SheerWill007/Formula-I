@@ -54,6 +54,9 @@ def test_run_once_fails_when_completed_session_ingestion_fails(monkeypatch):
         def close(self):
             self.closed = True
 
+        def execution_options(self, **_kwargs):
+            return self
+
     class Engine:
         def __init__(self):
             self.connection = Connection()
@@ -106,6 +109,9 @@ def test_run_once_does_not_fail_when_session_data_not_ready(monkeypatch):
 
         def close(self):
             self.closed = True
+
+        def execution_options(self, **_kwargs):
+            return self
 
     class Engine:
         def __init__(self):
@@ -167,6 +173,9 @@ def _stuck_run(monkeypatch, started):
 
         def close(self):
             pass
+
+        def execution_options(self, **_kwargs):
+            return self
 
     class Engine:
         def connect(self):
