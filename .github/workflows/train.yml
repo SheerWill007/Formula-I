@@ -20,7 +20,7 @@ permissions:
 jobs:
   train:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120  # one global + ~24 per-GP AutoML models, ~2 min each
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       ML_MODELS_DIR: /tmp/ml_models

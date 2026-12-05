@@ -89,6 +89,21 @@ def fetch_team_radio(
 _MIN_REQUEST_GAP_S = 0.4  # OpenF1's free tier allows ~3 requests/second
 _last_request_at = 0.0
 
+# HTTP 429 means OpenF1's rate window is spent: back off long enough for it to
+# reset (Retry-After when given, else 5/10/20/40 s) instead of 1.5 s and giving up.
+_RATE_LIMIT_ATTEMPTS = 5
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+
+
+def _rate_limit_wait(exc, attempt: int) -> float:
+    retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+    try:
+        if retry_after is not None:
+            return min(_RATE_LIMIT_MAX_WAIT_S, max(1.0, float(retry_after)))
+    except ValueError:
+        pass
+    return min(_RATE_LIMIT_MAX_WAIT_S, 5.0 * (2**attempt))
+
 
 def _throttle() -> None:
     import time
@@ -128,7 +143,7 @@ def _get_json(
         params
     )
     last_error = "unknown error"
-    for attempt in range(3):
+    for attempt in range(_RATE_LIMIT_ATTEMPTS):
         _throttle()
         try:
             with urllib.request.urlopen(
@@ -154,7 +169,12 @@ def _get_json(
                         "session is in progress"
                     ) from exc
                 return []
-            if exc.code in (429, 500, 502, 503) and attempt < 2:
+            if exc.code == 429 and attempt < _RATE_LIMIT_ATTEMPTS - 1:
+                wait = _rate_limit_wait(exc, attempt)
+                log.info("openf1.rate_limited", endpoint=endpoint, wait_seconds=wait)
+                time.sleep(wait)
+                continue
+            if exc.code in (500, 502, 503) and attempt < 2:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             break

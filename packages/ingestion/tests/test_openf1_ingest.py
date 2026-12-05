@@ -197,3 +197,46 @@ def test_cli_reports_restriction_instead_of_a_traceback(monkeypatch, capsys):
     code = openf1_ingest.main(["--year", "2026", "--gp", "Mexico City", "--session", "Q"])
     assert code == 2
     assert "Retry after the session ends" in capsys.readouterr().out
+
+
+def test_rate_limit_backs_off_then_succeeds(monkeypatch):
+    import io
+    import json
+    import urllib.error
+
+    from ingestion import openf1_client as of1
+
+    calls = {"n": 0}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def flaky(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {"Retry-After": "7"}, io.BytesIO(b"{}"))
+        return Resp(json.dumps([{"session_key": 1}]).encode())
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(of1.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(of1, "_throttle", lambda: None)
+    monkeypatch.setattr("time.sleep", sleeps.append)
+
+    assert of1._get_json("pit", {"session_key": 1}, strict=True) == [{"session_key": 1}]
+    assert calls["n"] == 3
+    assert sleeps == [7.0, 7.0]  # honours Retry-After
+
+
+def test_rate_limit_wait_without_header_grows_and_is_capped():
+    from ingestion import openf1_client as of1
+
+    class Exc:
+        headers = {}
+
+    waits = [of1._rate_limit_wait(Exc(), a) for a in range(6)]
+    assert waits[:4] == [5.0, 10.0, 20.0, 40.0]
+    assert max(waits) == of1._RATE_LIMIT_MAX_WAIT_S
